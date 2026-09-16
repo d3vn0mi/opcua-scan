@@ -597,7 +597,7 @@ async def read_server_nodes(client, args, target_report):
         except Exception:
             pass
         raise err
-    
+
 async def write_server_nodes(client, args):
     """
     Tries to write server nodes
@@ -619,7 +619,7 @@ async def write_server_nodes(client, args):
                 pass
             except Exception as err:
                 value = str(err)
-        
+
         except Exception as err:
             pretty_log(f"Could not obtain information: {err}", lvl="error")
             try:
@@ -726,6 +726,20 @@ async def get_server_nodes(client, args, target_report):
             client.get_root_node() if not args.root_node
             else client.get_node(args.root_node)
         )
+
+        # Report pruned subtrees so the scope of the scan is explicit
+        if getattr(args, "excluded_nodes", None):
+            skipped = ", ".join(
+                sorted(node.to_string() for node in args.excluded_nodes)
+            )
+            pretty_log(f"Skipping excluded subtree(s): {skipped}")
+        elif not args.root_node:
+            pretty_log(
+                "Traversing the full address space from the root node. This "
+                "can take several minutes; use -st to skip the standard "
+                "Server/Types/Views subtrees, or -r to pick a start node.",
+                lvl="critical"
+            )
 
         # Iterate over all nodes and check permissions
         pretty_log("Interesting Nodes:")
@@ -850,12 +864,56 @@ def iterate_endpoints(endpoints, target_report):
 
         # Convert certificate in base64 (easier to read in the output file)
         if target_report:
+            # asyncua >=2.0 returns None (not b"") for endpoints with no
+            # certificate, e.g. SecurityMode None; b64encode(None) raises.
             endpoint.ServerCertificate = base64.b64encode(
-                endpoint.ServerCertificate
+                endpoint.ServerCertificate or b""
             ).decode("utf-8")
             target_report["endpoints"].append(dataclasses.asdict(endpoint))
 
     pretty_log("-" * 40)
+
+
+# Standard OPC UA subtrees that are large and rarely relevant for
+# pen-testing. Traversing Server (i=2253) alone accounts for the vast
+# majority of node reads on a server with a small application address space.
+STANDARD_SKIP_NODES = {
+    "i=2253": "Server",
+    "i=86": "Types",
+    "i=87": "Views",
+}
+
+
+def build_exclusion_set(args):
+    """
+    Builds the set of NodeIds whose subtrees are skipped during traversal,
+    from --exclude-nodes and --skip-standard.
+
+    Accepts bare numeric ids ("2253"), short form ("i=2253") and fully
+    qualified form ("ns=0;i=2253"): all are normalised to ua.NodeId so that
+    comparison is independent of the spelling used on the command line.
+    """
+    raw = list(getattr(args, "exclude_nodes", None) or [])
+    if getattr(args, "skip_standard", False):
+        raw.extend(STANDARD_SKIP_NODES.keys())
+
+    excluded = set()
+    for item in raw:
+        item = str(item).strip()
+        if not item:
+            continue
+        # Allow "-xs 2253" as shorthand for "-xs i=2253"
+        if item.isdigit():
+            item = f"i={item}"
+        try:
+            excluded.add(ua.NodeId.from_string(item))
+        except Exception as err:
+            pretty_log(
+                f"Warning: ignoring invalid NodeId in exclusion list "
+                f"'{item}': {err}",
+                lvl="critical"
+            )
+    return excluded
 
 
 async def traverse_tree(args, root, targets_report_object_tree):
@@ -863,6 +921,11 @@ async def traverse_tree(args, root, targets_report_object_tree):
     Recursively iterates all nodes in subtree from given root and logs
     relevant information
     """
+    # Skip excluded subtrees entirely (see --exclude-nodes / --skip-standard).
+    # Returning here prunes the whole branch: no attribute reads, no recursion.
+    if root.nodeid in getattr(args, "excluded_nodes", ()):
+        return
+
     # Init default attributes
     parent_node = {
         "NodeId": "BadNodeIdUnknown",
@@ -1000,7 +1063,7 @@ async def read_node_values(args, root, targets_report_object_tree):
     else:
         child_nodes = await root.get_children()
     for child_node in child_nodes:
-        
+
         # Init default attributes
         node = {
             "NodeId": "BadNodeIdUnknown",
@@ -1008,8 +1071,8 @@ async def read_node_values(args, root, targets_report_object_tree):
             "BrowseName": "BadNodeIdUnknown",
             "Value": "BadAttributeIdInvalid",
             "UserRolePermissions": "BadAttributeIdInvalid",
-        }   
-        
+        }
+
         # Retrieve default attributes
         try:
             node["NodeId"] = child_node.nodeid.to_string()
@@ -1026,13 +1089,13 @@ async def read_node_values(args, root, targets_report_object_tree):
                 node["Value"] = ua_utils.val_to_string(
                     await child_node.read_value(), truncate=True
                 )
-            
+
             except ua.uaerrors._auto.BadAttributeIdInvalid:
                 pass
             except Exception as err:
                 node["Value"] = str(err)
             #print(node)
-            
+
             # UserRolePermissions
             try:
                 user_role_permissions = await child_node.read_attribute(
@@ -1052,9 +1115,9 @@ async def read_node_values(args, root, targets_report_object_tree):
                 f"Id: {child_node.nodeid.to_string()} - "
                 f"""Value: \033[92m\033[1m{node["Value"]}\033[0m"""
             )
-        
+
             #print(node)
-           
+
 
         except ua.uaerrors._auto.BadNodeIdUnknown:
             pass
@@ -1065,7 +1128,7 @@ async def read_node_values(args, root, targets_report_object_tree):
         args,
         targets_report_object_tree
     )
-        
+
 
 ##############################################################################
 #                                Main section                                #
@@ -1086,7 +1149,7 @@ async def main():
         await run_hello(args)
 
     elif args.command == "read_data":
-               
+
         if args.root_node:
             # Converts root_id to int if possible
             try:
@@ -1094,11 +1157,11 @@ async def main():
                 args.root_node = root_id
             except Exception:
                 pass
-        
+
         await read_data(args)
-    
+
     elif args.command == "write_data":
-               
+
         if args.root_node:
             # Converts root_id to int if possible
             try:
@@ -1106,7 +1169,7 @@ async def main():
                 args.root_node = root_id
             except Exception:
                 pass
-        
+
         await write_data(args)
 
     elif args.command == "server_config":
@@ -1139,6 +1202,9 @@ async def main():
             except Exception:
                 pass
 
+        # Resolve the exclusion list once; traverse_tree reads it per node
+        args.excluded_nodes = build_exclusion_set(args)
+
         await run_server_config(args)
 
 
@@ -1159,6 +1225,8 @@ def init_arg_parser():
             "./opcua_scan.py server_config -t hello_output.json\n"
             "./opcua_scan.py server_config -t 'opc.tcp://127.0.0.1:53530"
             "/OPCUA/SimulationServer' -a Username -u user -p pass -nw\n"
+            "./opcua_scan.py server_config -t 'opc.tcp://127.0.0.1:4840"
+            "/ServerName' -nw -st\n"
         )
     )
     subparsers = parser.add_subparsers(dest="command")
@@ -1367,6 +1435,32 @@ def init_server_config_arg_parser(subparsers):
         "--servers",
         action="store_true",
         help="Try to find other servers this server knows about"
+    )
+    parser_server_config.add_argument(
+        "-xs",
+        "--exclude-nodes",
+        action="append",
+        default=[],
+        dest="exclude_nodes",
+        metavar="NODE_ID",
+        help=(
+            "Skip this node and its entire subtree during iteration. "
+            "Repeatable (e.g. -xs i=2253 -xs i=86). Accepts '2253', "
+            "'i=2253' or 'ns=0;i=2253'"
+        )
+    )
+    parser_server_config.add_argument(
+        "-st",
+        "--skip-standard",
+        action="store_true",
+        dest="skip_standard",
+        help=(
+            "Skip the standard OPC UA subtrees that are large and rarely "
+            "relevant: Server (i=2253), Types (i=86), Views (i=87). "
+            "Dramatically speeds up -nw / -ne on servers with a small "
+            "application address space. "
+            "Equivalent to: -xs i=2253 -xs i=86 -xs i=87"
+        )
     )
     parser_server_config.add_argument(
         "-tfmt",
